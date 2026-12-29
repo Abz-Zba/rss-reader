@@ -38,7 +38,7 @@ diff --git a/lib/services/cloud_sync_transport.dart b/lib/services/cloud_sync_tr
 new file mode 100644
 --- /dev/null
 +++ b/lib/services/cloud_sync_transport.dart
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,107 @@
 +import 'dart:convert';
 +import 'package:http/http.dart' as http;
 +
@@ -90,7 +90,9 @@ new file mode 100644
 +
 +  Future<Map<String, String>> _headers() async {
 +    final token = await accessToken();
-+    if (token.isEmpty) throw StateError('Sign in first.');
++    if (token.isEmpty) {
++      throw StateError('Sign in first.');
++    }
 +    return {
 +      'apikey': publishableKey,
 +      'Authorization': 'Bearer $token',
@@ -112,7 +114,9 @@ new file mode 100644
 +  /// Loads bounded pages, including deleted entries. No destructive reset.
 +  /// Caller must complete reconciliation before advancing local sync state.
 +  Future<List<SyncRecord>> pullPage({int offset = 0, int limit = 200}) async {
-+    if (offset < 0 || limit < 1 || limit > 200) throw ArgumentError('Invalid page.');
++    if (offset < 0 || limit < 1 || limit > 200) {
++      throw ArgumentError('Invalid page.');
++    }
 +    final uri = projectUrl.replace(path: '/rest/v1/reader_sync',
 +      queryParameters: {
 +        'select': 'kind,entity_id,payload,deleted,revision',
@@ -133,8 +137,12 @@ new file mode 100644
 +        'p_payload': record.payload, 'p_deleted': record.deleted,
 +        'p_expected_revision': record.revision,
 +      })).timeout(const Duration(seconds: 20)));
-+    if (rows.isEmpty) throw const SyncConflict();
-+    if (rows.length != 1) throw StateError('Unexpected sync response.');
++    if (rows.isEmpty) {
++      throw const SyncConflict();
++    }
++    if (rows.length != 1) {
++      throw StateError('Unexpected sync response.');
++    }
 +    return rows.single;
 +  }
 +}
@@ -630,7 +638,7 @@ new file mode 100644
 +import 'package:flutter_test/flutter_test.dart';
 +import 'package:http/http.dart' as http;
 +import 'package:http/testing.dart';
-+import '../lib/services/cloud_sync_transport.dart';
++import 'package:ice_cream_rss_reader/services/cloud_sync_transport.dart';
 +
 +CloudSyncTransport transport(http.Client client) => CloudSyncTransport(
 +  projectUrl: Uri.parse('https://example.supabase.co'),
@@ -675,8 +683,8 @@ new file mode 100644
 @@ -0,0 +1,37 @@
 +import 'dart:convert';
 +import 'package:flutter_test/flutter_test.dart';
-+import '../lib/services/cloud_sync_preview.dart';
-+import '../lib/services/cloud_sync_transport.dart';
++import 'package:ice_cream_rss_reader/services/cloud_sync_preview.dart';
++import 'package:ice_cream_rss_reader/services/cloud_sync_transport.dart';
 +
 +void main() {
 +  const local = SyncRecord('subscription','https://news.example/rss',
@@ -939,6 +947,6 @@ new file mode 100644
 +5. Never share private credentials, service-role keys or feed data on GitHub. This public repository contains application code only. Private feed URLs (including tokens) would be sent to your own Supabase database if you consent in the app.
 +
 +## Test builds
-+The `localfirst-preview` branch contains a test-only CI workflow that analyzes the source, runs sync safety tests, and produces a debug APK and a portable Windows ZIP. It does not publish to an app store, sign a production release, or use any credentials. The original upstream release workflows are retained in the main branch for comparison but deliberately removed from the preview branch to avoid triggering them.
++The `localfirst-preview` branch contains a test-only CI workflow that analyzes the source, runs sync safety tests, and produces a debug APK and a portable Windows ZIP. It does not publish to an app store, sign a production release, or use any credentials. The inherited upstream workflows remain present; the dedicated preview branch and push filters avoid invoking store releases.
 +
 +Windows runtime and Android device validation are still required. Full sync needs a durable per-account outbox, stable identities, revision-aware reconciliation of updates and tombstones, and authenticated session management. The free-cloud provider must remain replaceable and never gate local reader startup.
