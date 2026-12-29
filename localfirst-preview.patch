@@ -1,0 +1,944 @@
+diff --git a/lib/services/app_backup.dart b/lib/services/app_backup.dart
+--- a/lib/services/app_backup.dart
++++ b/lib/services/app_backup.dart
+@@ -95,6 +95,7 @@
+   required SubscriptionProvider subscriptions,
+   required BookmarkProvider bookmarks,
+   required FeedProvider feed,
++  bool restoreSettings = true,
+ }) async {
+   final backup = _parse(json);
+   return RestoreCoordinator.run(
+@@ -105,6 +106,7 @@
+       subscriptions: subscriptions,
+       bookmarks: bookmarks,
+       feed: feed,
++      restoreSettings: restoreSettings,
+     ),
+   );
+ }
+@@ -115,6 +117,7 @@
+   required SubscriptionProvider subscriptions,
+   required BookmarkProvider bookmarks,
+   required FeedProvider feed,
++  required bool restoreSettings,
+ }) async {
+   // Durable before the first write; when it cannot be written nothing
+   // changed.
+@@ -144,7 +147,7 @@
+     // Settings last: restored bookmarks register under them (full text
+     // follows `autoFullText`).
+     await _restoreStep(RestoreStep.settings);
+-    await settings.restoreBackupValues(backup.settings);
++    if (restoreSettings) await settings.restoreBackupValues(backup.settings);
+     await _restoreStep(RestoreStep.commit);
+     await RestoreJournal.commit();
+     committed.complete(true);
+diff --git a/lib/services/cloud_sync_transport.dart b/lib/services/cloud_sync_transport.dart
+new file mode 100644
+--- /dev/null
++++ b/lib/services/cloud_sync_transport.dart
+@@ -0,0 +1,99 @@
++import 'dart:convert';
++import 'package:http/http.dart' as http;
++
++/// Transport only: caller owns authentication, persistent outbox and UI.
++class SyncRecord {
++  const SyncRecord(this.kind, this.id, this.payload, this.deleted, this.revision);
++  final String kind, id;
++  final Map<String, dynamic> payload;
++  final bool deleted;
++  final int revision;
++  factory SyncRecord.fromJson(Map<String, dynamic> json) => SyncRecord(
++    json['kind'] as String, json['entity_id'] as String,
++    Map<String, dynamic>.from(json['payload'] as Map),
++    json['deleted'] as bool, json['revision'] as int,
++  );
++
++  /// Source-scoped article identity; avoid ambiguous string concatenation.
++  static String articleId(String feedUrl, String normalizedId) =>
++    jsonEncode([feedUrl, normalizedId]);
++}
++
++class SyncConflict implements Exception {
++  const SyncConflict();
++  @override
++  String toString() => 'The cloud record changed. Reload and resolve before retrying.';
++}
++
++class CloudSyncTransport {
++  CloudSyncTransport({
++    required this.projectUrl,
++    required this.publishableKey,
++    required this.accessToken,
++    required this.client,
++  }) {
++    if (projectUrl.scheme != 'https' || projectUrl.userInfo.isNotEmpty ||
++        projectUrl.host.isEmpty || projectUrl.hasQuery || projectUrl.hasFragment ||
++        (projectUrl.path.isNotEmpty && projectUrl.path != '/')) {
++      throw ArgumentError('Use the HTTPS Supabase project origin.');
++    }
++    if (publishableKey.startsWith('sb_secret_')) {
++      throw ArgumentError('Use only a public publishable key.');
++    }
++  }
++
++  final Uri projectUrl;
++  final String publishableKey;
++  final Future<String> Function() accessToken;
++  final http.Client client;
++
++  Future<Map<String, String>> _headers() async {
++    final token = await accessToken();
++    if (token.isEmpty) throw StateError('Sign in first.');
++    return {
++      'apikey': publishableKey,
++      'Authorization': 'Bearer $token',
++      'Content-Type': 'application/json',
++      'Accept': 'application/json',
++    };
++  }
++
++  List<SyncRecord> _decode(http.Response response) {
++    if (response.statusCode < 200 || response.statusCode >= 300) {
++      // Avoid logging tokens, URLs with private feed IDs, or response payloads.
++      throw StateError('Cloud sync request failed (${response.statusCode}).');
++    }
++    return (jsonDecode(response.body) as List)
++      .map((row) => SyncRecord.fromJson(Map<String, dynamic>.from(row as Map)))
++      .toList();
++  }
++
++  /// Loads bounded pages, including deleted entries. No destructive reset.
++  /// Caller must complete reconciliation before advancing local sync state.
++  Future<List<SyncRecord>> pullPage({int offset = 0, int limit = 200}) async {
++    if (offset < 0 || limit < 1 || limit > 200) throw ArgumentError('Invalid page.');
++    final uri = projectUrl.replace(path: '/rest/v1/reader_sync',
++      queryParameters: {
++        'select': 'kind,entity_id,payload,deleted,revision',
++        'order': 'kind.asc,entity_id.asc',
++        'offset': '$offset', 'limit': '$limit',
++      });
++    return _decode(await client.get(uri, headers: await _headers())
++      .timeout(const Duration(seconds: 20)));
++  }
++
++  /// expectedRevision 0 is a new row; all other writes require the known revision.
++  /// On conflict, the caller must retain its pending change instead of overwriting.
++  Future<SyncRecord> write(SyncRecord record) async {
++    final uri = projectUrl.replace(path: '/rest/v1/rpc/reader_sync_write');
++    final rows = _decode(await client.post(uri, headers: await _headers(),
++      body: jsonEncode({
++        'p_kind': record.kind, 'p_entity_id': record.id,
++        'p_payload': record.payload, 'p_deleted': record.deleted,
++        'p_expected_revision': record.revision,
++      })).timeout(const Duration(seconds: 20)));
++    if (rows.isEmpty) throw const SyncConflict();
++    if (rows.length != 1) throw StateError('Unexpected sync response.');
++    return rows.single;
++  }
++}
+diff --git a/lib/services/cloud_sync_preview.dart b/lib/services/cloud_sync_preview.dart
+new file mode 100644
+--- /dev/null
++++ b/lib/services/cloud_sync_preview.dart
+@@ -0,0 +1,184 @@
++import 'dart:convert';
++
++import 'package:http/http.dart' as http;
++import 'app_backup.dart';
++import 'article_identity.dart';
++import 'cloud_sync_transport.dart';
++
++/// The preview deliberately supports additions only. No cloud state can remove
++/// a local subscription, bookmark, or read mark. Conflicting existing values
++/// are left alone. The advanced two-way reconciliation is a separate phase.
++typedef SyncPreviewResult = ({
++  int uploaded,
++  int skipped,
++  String? additions,
++});
++
++class SyncPreviewService {
++  const SyncPreviewService();
++
++  static Uri projectOrigin(String input) {
++    final uri = Uri.tryParse(input.trim());
++    if (uri == null ||
++        uri.scheme != 'https' ||
++        !RegExp(r'^[a-z0-9]+\.supabase\.co$').hasMatch(uri.host) ||
++        (uri.hasPort && uri.port != 443) ||
++        uri.userInfo.isNotEmpty ||
++        (uri.path.isNotEmpty && uri.path != '/') ||
++        uri.hasQuery ||
++        uri.hasFragment) {
++      throw const FormatException('Enter a Supabase HTTPS project URL.');
++    }
++    return uri;
++  }
++
++  static Future<String> signIn({
++    required http.Client client,
++    required Uri origin,
++    required String key,
++    required String email,
++    required String password,
++  }) async {
++    if (!key.startsWith('sb_publishable_')) {
++      throw const FormatException('Use a Supabase publishable key.');
++    }
++    final response = await client.post(
++      origin.replace(
++        path: '/auth/v1/token',
++        queryParameters: {'grant_type': 'password'},
++      ),
++      headers: {'apikey': key, 'Content-Type': 'application/json'},
++      body: jsonEncode({'email': email, 'password': password}),
++    ).timeout(const Duration(seconds: 20));
++    if (response.statusCode != 200) {
++      throw StateError('Cloud sign-in failed.');
++    }
++    final token = (jsonDecode(response.body) as Map)['access_token'];
++    if (token is! String || token.isEmpty) throw StateError('Invalid session.');
++    return token;
++  }
++
++  static String recordKey(SyncRecord r) => jsonEncode([r.kind, r.id]);
++
++  static List<SyncRecord> localRecords(String backup) {
++    checkAppBackup(backup);
++    final map = jsonDecode(backup) as Map<String, dynamic>;
++    final result = <SyncRecord>[];
++    void add(String kind, String id, Map<String, dynamic> payload) {
++      result.add(SyncRecord(kind, id, payload, false, 0));
++    }
++
++    for (final raw in map['subscriptions'] as List) {
++      final row = Map<String, dynamic>.from(raw as Map);
++      add('subscription', ArticleIdentity.normalizeFeedUrl(row['url'] as String), row);
++    }
++    for (final name in map['customCategories'] as List) {
++      add('folder', (name as String).trim().toLowerCase(), {'name': name});
++    }
++    for (final raw in map['bookmarks'] as List) {
++      final row = Map<String, dynamic>.from(raw as Map);
++      final ref = ArticleRef(row['feedUrl'] as String, row['id'] as String);
++      // Only a bookmarked feed's saved snapshot, never its cached media.
++      add('star', ref.key, row);
++    }
++    for (final raw in map['readItems'] as List) {
++      final pair = raw as List;
++      final ref = ArticleRef(pair[0] as String, pair[1] as String);
++      add('read', ref.key, {'feedUrl': ref.feedUrl, 'id': ref.id});
++    }
++    return result;
++  }
++
++  /// Creates a backup of missing additions only. An empty cloud returns null,
++  /// never an empty replacement database. Existing payloads win locally.
++  static String? additionsBackup(
++    Iterable<SyncRecord> remote,
++    Iterable<SyncRecord> local,
++  ) {
++    final known = local.map(recordKey).toSet();
++    final subscriptions = <Map<String, dynamic>>[];
++    final folders = <String>[];
++    final stars = <Map<String, dynamic>>[];
++    final reads = <List<String>>[];
++    for (final row in remote) {
++      if (row.deleted || known.contains(recordKey(row))) continue;
++      final p = row.payload;
++      switch (row.kind) {
++        case 'subscription':
++          if (ArticleIdentity.normalizeFeedUrl(p['url'] as String) != row.id) {
++            throw const FormatException('Subscription key mismatch.');
++          }
++          subscriptions.add(p);
++        case 'folder':
++          final name = p['name'] as String;
++          if (name.trim().isEmpty || name.trim().toLowerCase() != row.id) {
++            throw const FormatException('Folder key mismatch.');
++          }
++          folders.add(name);
++        case 'star':
++        case 'read':
++          final ref = ArticleRef(p['feedUrl'] as String, p['id'] as String);
++          if (ref.key != row.id || ref.feedUrl.isEmpty || ref.id.isEmpty) {
++            throw const FormatException('Article key mismatch.');
++          }
++          if (row.kind == 'star') {
++            stars.add(p);
++          } else {
++            reads.add([ref.feedUrl, ref.id]);
++          }
++        default:
++          throw const FormatException('Unknown record kind.');
++      }
++      known.add(recordKey(row));
++    }
++    if (subscriptions.isEmpty && folders.isEmpty && stars.isEmpty && reads.isEmpty) {
++      return null;
++    }
++    final json = jsonEncode({
++      'format': AppBackup.format,
++      'version': AppBackup.version,
++      'subscriptions': subscriptions,
++      'customCategories': folders,
++      'bookmarks': stars,
++      'readItems': reads,
++    });
++    checkAppBackup(json);
++    return json;
++  }
++
++  Future<SyncPreviewResult> exchange(
++    CloudSyncTransport transport,
++    String localBackup,
++  ) async {
++    final local = localRecords(localBackup);
++    final remote = <SyncRecord>[];
++    // A failed/truncated pull never reaches the importer.
++    for (var offset = 0; ; offset += 200) {
++      if (offset > 20000) throw StateError('Sync record limit exceeded.');
++      final page = await transport.pullPage(offset: offset);
++      remote.addAll(page);
++      if (page.length < 200) break;
++    }
++    final additions = additionsBackup(remote, local);
++    final existing = remote.map(recordKey).toSet();
++    var uploaded = 0;
++    var skipped = 0;
++    for (final row in local) {
++      if (existing.contains(recordKey(row))) continue;
++      // Headroom for PostgreSQL jsonb formatting and index key size.
++      if (utf8.encode(row.id).length > 1800 ||
++          utf8.encode(jsonEncode(row.payload)).length > 100000) {
++        skipped++;
++        continue;
++      }
++      try {
++        await transport.write(row);
++        uploaded++;
++        existing.add(recordKey(row));
++      } on SyncConflict {
++        skipped++;
++      }
++    }
++    return (uploaded: uploaded, skipped: skipped, additions: additions);
++  }
++}
+diff --git a/lib/widgets/settings/cloud_sync_dialog.dart b/lib/widgets/settings/cloud_sync_dialog.dart
+new file mode 100644
+--- /dev/null
++++ b/lib/widgets/settings/cloud_sync_dialog.dart
+@@ -0,0 +1,164 @@
++import 'package:http/http.dart' as http;
++import 'package:material_ui/material_ui.dart';
++import 'package:provider/provider.dart';
++
++import '../../l10n/app_localizations.dart';
++import '../../providers/bookmark_provider.dart';
++import '../../providers/feed_provider.dart';
++import '../../providers/settings_provider.dart';
++import '../../providers/subscription_provider.dart';
++import '../../screens/restore_recovery_screen.dart';
++import '../../services/app_backup.dart';
++import '../../services/cloud_sync_preview.dart';
++import '../../services/cloud_sync_transport.dart';
++import '../../services/restore_journal.dart';
++
++Future<void> openCloudSyncPreview(BuildContext context) async {
++  final settings = context.read<SettingsProvider>();
++  final subscriptions = context.read<SubscriptionProvider>();
++  final bookmarks = context.read<BookmarkProvider>();
++  final feed = context.read<FeedProvider>();
++  await showDialog<void>(
++    context: context,
++    barrierDismissible: false,
++    builder: (_) => _CloudSyncDialog(
++      settings: settings, subscriptions: subscriptions,
++      bookmarks: bookmarks, feed: feed,
++    ),
++  );
++}
++
++class _CloudSyncDialog extends StatefulWidget {
++  const _CloudSyncDialog({
++    required this.settings, required this.subscriptions,
++    required this.bookmarks, required this.feed,
++  });
++
++  final SettingsProvider settings;
++  final SubscriptionProvider subscriptions;
++  final BookmarkProvider bookmarks;
++  final FeedProvider feed;
++
++  @override
++  State<_CloudSyncDialog> createState() => _CloudSyncDialogState();
++}
++
++class _CloudSyncDialogState extends State<_CloudSyncDialog> {
++  final _url = TextEditingController();
++  final _key = TextEditingController();
++  final _email = TextEditingController();
++  final _password = TextEditingController();
++  bool _busy = false;
++  bool _consent = false;
++  String? _status;
++
++  @override
++  void dispose() {
++    _url.dispose();
++    _key.dispose();
++    _email.dispose();
++    _password.dispose();
++    super.dispose();
++  }
++
++  Future<void> _sync() async {
++    if (_busy || !_consent) return;
++    final l10n = AppLocalizations.of(context);
++    setState(() { _busy = true; _status = null; });
++    final client = http.Client();
++    try {
++      final project = SyncPreviewService.projectOrigin(_url.text);
++      final key = _key.text.trim();
++      final token = await SyncPreviewService.signIn(
++        client: client, origin: project, key: key,
++        email: _email.text.trim(), password: _password.text,
++      );
++      if (!mounted) return;
++      _password.clear();
++      final transport = CloudSyncTransport(
++        projectUrl: project, publishableKey: key,
++        accessToken: () async => token, client: client,
++      );
++      final local = exportAppBackup(
++        settings: widget.settings, subscriptions: widget.subscriptions,
++        bookmarks: widget.bookmarks, feed: widget.feed,
++      );
++      final result = await const SyncPreviewService().exchange(transport, local);
++      if (!mounted) return;
++      final additions = result.additions;
++      if (additions != null) {
++        await restoreAppBackup(
++          additions, settings: widget.settings,
++          subscriptions: widget.subscriptions, bookmarks: widget.bookmarks,
++          feed: widget.feed, restoreSettings: false,
++        );
++      }
++      if (mounted) {
++        setState(() => _status = l10n.cloudPreviewDone(result.uploaded, result.skipped));
++      }
++    } on RestoreUnresolved {
++      showRestoreRecovery(RestoreRecovery.failed);
++    } catch (_) {
++      if (mounted) setState(() => _status = l10n.cloudPreviewFailed);
++    } finally {
++      client.close();
++      if (mounted) {
++        _password.clear();
++        setState(() => _busy = false);
++      }
++    }
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final l10n = AppLocalizations.of(context);
++    return PopScope(
++      canPop: !_busy,
++      child: AlertDialog(
++        title: Text(l10n.cloudPreviewTitle),
++        content: SizedBox(
++          width: 460,
++          child: SingleChildScrollView(
++            child: Column(
++              mainAxisSize: MainAxisSize.min,
++              crossAxisAlignment: CrossAxisAlignment.start,
++              children: [
++                Text(l10n.cloudPreviewDescription),
++                const SizedBox(height: 12),
++                TextField(controller: _url, enabled: !_busy,
++                  keyboardType: TextInputType.url,
++                  decoration: InputDecoration(labelText: l10n.cloudPreviewUrl)),
++                TextField(controller: _key, enabled: !_busy,
++                  autocorrect: false, enableSuggestions: false,
++                  decoration: InputDecoration(labelText: l10n.cloudPreviewKey)),
++                TextField(controller: _email, enabled: !_busy,
++                  keyboardType: TextInputType.emailAddress,
++                  decoration: InputDecoration(labelText: l10n.cloudPreviewEmail)),
++                TextField(controller: _password, enabled: !_busy,
++                  obscureText: true, autocorrect: false, enableSuggestions: false,
++                  decoration: InputDecoration(labelText: l10n.cloudPreviewPassword)),
++                CheckboxListTile(
++                  contentPadding: EdgeInsets.zero,
++                  value: _consent, onChanged: _busy ? null :
++                    (value) => setState(() => _consent = value ?? false),
++                  title: Text(l10n.cloudPreviewConsent),
++                ),
++                if (_busy) const LinearProgressIndicator(),
++                if (_status != null) Padding(
++                  padding: const EdgeInsets.only(top: 12),
++                  child: Text(_status!),
++                ),
++              ],
++            ),
++          ),
++        ),
++        actions: [
++          TextButton(onPressed: _busy ? null : () => Navigator.of(context).pop(),
++            child: Text(l10n.cancel)),
++          FilledButton(onPressed: _busy || !_consent ? null : _sync,
++            child: Text(l10n.cloudPreviewSync)),
++        ],
++      ),
++    );
++  }
++}
+diff --git a/lib/screens/settings_screen.dart b/lib/screens/settings_screen.dart
+--- a/lib/screens/settings_screen.dart
++++ b/lib/screens/settings_screen.dart
+@@ -29,6 +29,7 @@
+ import '../widgets/adaptive_dialog.dart';
+ import '../widgets/keyword_input_sheet.dart';
+ import '../widgets/settings/app_icon_picker.dart';
++import '../widgets/settings/cloud_sync_dialog.dart';
+ import '../widgets/settings/settings_widgets.dart';
+ import '../widgets/constrained_width.dart';
+ import '../theme/app_fonts.dart';
+@@ -787,6 +788,16 @@
+             ],
+           ),
+ 
++          SettingsSectionTitle(title: l10n.cloudPreviewTitle),
++          SettingsCard(children: [
++            SettingsActionTile(
++              icon: Icons.cloud_sync_outlined,
++              title: l10n.cloudPreviewTitle,
++              subtitle: l10n.cloudPreviewDescription,
++              onTap: () => openCloudSyncPreview(context),
++            ),
++          ]),
++
+           SettingsSectionTitle(title: l10n.about),
+           SettingsCard(
+             children: [
+diff --git a/lib/l10n/app_en.arb b/lib/l10n/app_en.arb
+--- a/lib/l10n/app_en.arb
++++ b/lib/l10n/app_en.arb
+@@ -1,7 +1,7 @@
+ {
+   "@@locale": "en",
+   "appTitle": "RSS Reader",
+-  "appName": "Dondurma RSS Reader",
++  "appName": "RSS Reader Preview",
+   "feedsTab": "Feeds",
+   "foldersTab": "Categories",
+   "bookmarksTab": "Bookmarks",
+@@ -707,5 +707,25 @@
+   "widgetConfigNoCategories": "No categories yet. Open the app and load your feeds first.",
+   "@widgetConfigNoCategories": {"description": "Category widget setup dialog: no categories yet"},
+   "widgetConfigOk": "OK",
+-  "@widgetConfigOk": {"description": "Category widget setup dialog: confirm button"}
++  "@widgetConfigOk": {"description": "Category widget setup dialog: confirm button"},
++  "cloudPreviewTitle": "Cloud sync (preview)",
++  "cloudPreviewDescription": "Optional one-time merge. Adds missing subscriptions, folders, stars and read marks. Does not sync deletions, edits or unread changes; removed items may reappear. Reading works without cloud sync.",
++  "cloudPreviewUrl": "Supabase project URL",
++  "cloudPreviewKey": "Publishable key",
++  "cloudPreviewEmail": "Email",
++  "cloudPreviewPassword": "Password",
++  "cloudPreviewConsent": "I agree to upload my feed URLs (including any private links), saved article metadata and reading marks to my Supabase project.",
++  "cloudPreviewSync": "Sign in and merge",
++  "cloudPreviewDone": "Merge completed. {uploaded} records uploaded; {skipped} skipped.",
++  "cloudPreviewFailed": "Cloud merge stopped. Local data was not replaced. Cloud uploads completed before the error may remain.",
++  "@cloudPreviewDone": {
++    "placeholders": {
++      "uploaded": {
++        "type": "int"
++      },
++      "skipped": {
++        "type": "int"
++      }
++    }
++  }
+ }
+diff --git a/lib/l10n/app_tr.arb b/lib/l10n/app_tr.arb
+--- a/lib/l10n/app_tr.arb
++++ b/lib/l10n/app_tr.arb
+@@ -1,7 +1,7 @@
+ {
+   "@@locale": "tr",
+   "appTitle": "RSS Okuyucu",
+-  "appName": "Dondurma RSS Reader",
++  "appName": "RSS Reader Preview",
+   "feedsTab": "Haberler",
+   "foldersTab": "Kategoriler",
+   "bookmarksTab": "Yer İşaretleri",
+@@ -503,5 +503,15 @@
+   "widgetConfigTitle": "Kategori seç",
+   "widgetConfigPrompt": "Bu widget hangi kategoriyi göstersin?",
+   "widgetConfigNoCategories": "Henüz kategori yok. Önce uygulamayı açıp feedleri yükleyin.",
+-  "widgetConfigOk": "Tamam"
++  "widgetConfigOk": "Tamam",
++  "cloudPreviewTitle": "Bulut eşitleme (önizleme)",
++  "cloudPreviewDescription": "İsteğe bağlı tek seferlik birleştirme. Eksik abonelikler, klasörler, yer imleri ve okuma işaretleri eklenir. Silmeler, düzenlemeler ve okunmadı durumu eşitlenmez; kaldırılan öğeler geri gelebilir. Bulutsuz okuma çalışır.",
++  "cloudPreviewUrl": "Supabase proje URL’si",
++  "cloudPreviewKey": "Yayınlanabilir anahtar",
++  "cloudPreviewEmail": "E-posta",
++  "cloudPreviewPassword": "Parola",
++  "cloudPreviewConsent": "Akış URL’lerimi (özel bağlantılar dahil), kayıtlı makale verilerini ve okuma işaretlerimi Supabase projeme yüklemeyi kabul ediyorum.",
++  "cloudPreviewSync": "Giriş yap ve birleştir",
++  "cloudPreviewDone": "Birleştirme tamamlandı. {uploaded} kayıt yüklendi; {skipped} atlandı.",
++  "cloudPreviewFailed": "Bulut birleştirme durdu. Yerel veriler değiştirilmedi. Hatadan önce tamamlanan yüklemeler bulutta kalabilir."
+ }
+diff --git a/lib/l10n/app_es.arb b/lib/l10n/app_es.arb
+--- a/lib/l10n/app_es.arb
++++ b/lib/l10n/app_es.arb
+@@ -1,7 +1,7 @@
+ {
+   "@@locale": "es",
+   "appTitle": "Lector de RSS",
+-  "appName": "Dondurma RSS Reader",
++  "appName": "RSS Reader Preview",
+   "feedsTab": "Fuentes",
+   "foldersTab": "Categorías",
+   "bookmarksTab": "Marcadores",
+@@ -503,5 +503,15 @@
+   "widgetConfigTitle": "Elige una categoría",
+   "widgetConfigPrompt": "¿Qué categoría debe mostrar este widget?",
+   "widgetConfigNoCategories": "Aún no hay categorías. Abre la aplicación y carga tus feeds primero.",
+-  "widgetConfigOk": "Aceptar"
++  "widgetConfigOk": "Aceptar",
++  "cloudPreviewTitle": "Sincronización en la nube (vista previa)",
++  "cloudPreviewDescription": "Combinación opcional de una sola vez. Añade suscripciones, carpetas, favoritos y marcas de lectura que faltan. No sincroniza eliminaciones, ediciones ni cambios a no leído; pueden reaparecer elementos eliminados. La lectura funciona sin la nube.",
++  "cloudPreviewUrl": "URL del proyecto Supabase",
++  "cloudPreviewKey": "Clave publicable",
++  "cloudPreviewEmail": "Correo electrónico",
++  "cloudPreviewPassword": "Contraseña",
++  "cloudPreviewConsent": "Acepto subir mis URL de fuentes (incluidos enlaces privados), metadatos de artículos guardados y marcas de lectura a mi proyecto Supabase.",
++  "cloudPreviewSync": "Iniciar sesión y combinar",
++  "cloudPreviewDone": "Combinación completada. {uploaded} registros subidos; {skipped} omitidos.",
++  "cloudPreviewFailed": "Se detuvo la combinación. No se sustituyeron los datos locales. Las cargas anteriores al error pueden permanecer en la nube."
+ }
+diff --git a/test/cloud_sync_transport_test.dart b/test/cloud_sync_transport_test.dart
+new file mode 100644
+--- /dev/null
++++ b/test/cloud_sync_transport_test.dart
+@@ -0,0 +1,42 @@
++import 'dart:convert';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:http/http.dart' as http;
++import 'package:http/testing.dart';
++import '../lib/services/cloud_sync_transport.dart';
++
++CloudSyncTransport transport(http.Client client) => CloudSyncTransport(
++  projectUrl: Uri.parse('https://example.supabase.co'),
++  publishableKey: 'sb_publishable_test',
++  accessToken: () async => 'test-user-token',
++  client: client,
++);
++
++void main() {
++  test('article identity is scoped by source', () {
++    expect(SyncRecord.articleId('https://a.example/rss','1'),
++      isNot(SyncRecord.articleId('https://b.example/rss','1')));
++  });
++  test('write uses authenticated compare-and-swap', () async {
++    final t = transport(MockClient((request) async {
++      expect(request.headers['authorization'], 'Bearer test-user-token');
++      expect(request.url.path, '/rest/v1/rpc/reader_sync_write');
++      final body = jsonDecode(request.body);
++      expect(body['p_expected_revision'], 2);
++      return http.Response(jsonEncode([{
++        'kind':'read','entity_id':'a','payload':{'read':true},
++        'deleted':false,'revision':3,
++      }]), 200);
++    }));
++    final r = await t.write(const SyncRecord('read','a',{'read':true},false,2));
++    expect(r.revision, 3);
++  });
++  test('stale write fails without blind retries', () async {
++    final t = transport(MockClient((_) async => http.Response('[]',200)));
++    await expectLater(t.write(const SyncRecord('read','a',{},false,2)),
++      throwsA(isA<SyncConflict>()));
++  });
++  test('network error does not masquerade as empty cloud data', () async {
++    final t = transport(MockClient((_) async => http.Response('{}',503)));
++    await expectLater(t.pullPage(), throwsStateError);
++  });
++}
+diff --git a/test/cloud_sync_preview_test.dart b/test/cloud_sync_preview_test.dart
+new file mode 100644
+--- /dev/null
++++ b/test/cloud_sync_preview_test.dart
+@@ -0,0 +1,37 @@
++import 'dart:convert';
++import 'package:flutter_test/flutter_test.dart';
++import '../lib/services/cloud_sync_preview.dart';
++import '../lib/services/cloud_sync_transport.dart';
++
++void main() {
++  const local = SyncRecord('subscription','https://news.example/rss',
++    {'url':'https://news.example/rss','name':'Local'},false,0);
++  test('empty cloud never replaces local data', () {
++    expect(SyncPreviewService.additionsBackup([], [local]), isNull);
++  });
++  test('cloud tombstone never removes a local feed', () {
++    const tombstone = SyncRecord('subscription','https://news.example/rss',{},true,5);
++    expect(SyncPreviewService.additionsBackup([tombstone], [local]), isNull);
++  });
++  test('local existing subscription wins', () {
++    const remote = SyncRecord('subscription','https://news.example/rss',
++      {'url':'https://news.example/rss','name':'Remote'},false,2);
++    expect(SyncPreviewService.additionsBackup([remote], [local]), isNull);
++  });
++  test('remote new feed is emitted as a valid additive backup', () {
++    const remote = SyncRecord('subscription','https://other.example/rss',
++      {'url':'https://other.example/rss','name':'Other'},false,1);
++    final backup = jsonDecode(SyncPreviewService.additionsBackup([remote],[local])!);
++    expect(backup['subscriptions'].length,1);
++    expect(backup['subscriptions'][0]['url'],'https://other.example/rss');
++  });
++  test('malformed remote key fails validation', () {
++    const remote = SyncRecord('subscription','wrong',
++      {'url':'https://other.example/rss'},false,1);
++    expect(() => SyncPreviewService.additionsBackup([remote],[local]),throwsFormatException);
++  });
++  test('credentials restricted to Supabase project hosts', () {
++    expect(() => SyncPreviewService.projectOrigin('https://supabase.co.example.org'),throwsFormatException);
++    expect(SyncPreviewService.projectOrigin('https://abc123.supabase.co').host,'abc123.supabase.co');
++  });
++}
+diff --git a/lib/main.dart b/lib/main.dart
+--- a/lib/main.dart
++++ b/lib/main.dart
+@@ -72,7 +72,7 @@
+   // One Hive writer per process: a background task that holds the boxes
+   // finishes first, later ones hand their pass to this isolate.
+   if (!kIsWeb) await StorageOwner.claimForUi();
+-  await Hive.initFlutter();
++  await Hive.initFlutter('RSSReaderPreview');
+   await Hive.openBox('settings');
+   await Hive.openBox('feeds');
+   await Hive.openBox('bookmarks');
+diff --git a/lib/services/background_fetch_service.dart b/lib/services/background_fetch_service.dart
+--- a/lib/services/background_fetch_service.dart
++++ b/lib/services/background_fetch_service.dart
+@@ -41,7 +41,7 @@
+     if (await StorageOwner.handOffToUi()) return true;
+     StorageOwner.enterBackground();
+     try {
+-      await Hive.initFlutter();
++      await Hive.initFlutter('RSSReaderPreview');
+       await Future.wait([
+         Hive.openBox('settings'),
+         Hive.openBox('feeds'),
+@@ -124,7 +124,7 @@
+     Future<bool> publish(Future<void> Function() action) =>
+         publishFromBackground(gate, ticket, action);
+ 
+-    await Hive.initFlutter();
++    await Hive.initFlutter('RSSReaderPreview');
+     await Future.wait([
+       Hive.openBox('settings'),
+       Hive.openBox('feeds'),
+diff --git a/lib/services/article_media_store.dart b/lib/services/article_media_store.dart
+--- a/lib/services/article_media_store.dart
++++ b/lib/services/article_media_store.dart
+@@ -27,7 +27,7 @@
+         known ??
+         (_root ??
+             Directory(
+-              '${(await getApplicationDocumentsDirectory()).path}/offline_media',
++              '${(await getApplicationDocumentsDirectory()).path}/RSSReaderPreview/offline_media',
+             ));
+     // A reset may delete the pool directory, so existence is checked each
+     // time; the temp-file sweep lists the whole pool and runs once per
+diff --git a/lib/services/lifecycle_gate_factory_io.dart b/lib/services/lifecycle_gate_factory_io.dart
+--- a/lib/services/lifecycle_gate_factory_io.dart
++++ b/lib/services/lifecycle_gate_factory_io.dart
+@@ -10,7 +10,7 @@
+ Future<LifecycleGate> openPlatformLifecycleGate() async {
+   final support = await getApplicationSupportDirectory();
+   final coordinator = LifecycleCoordinator(
+-    directory: Directory('${support.path}/lifecycle'),
++    directory: Directory('${support.path}/RSSReaderPreview/lifecycle'),
+   );
+   await coordinator.initialize();
+   return coordinator;
+@@ -20,7 +20,7 @@
+ /// directory per user and app ID, shared by every launch that would open the
+ /// same Hive boxes (documents directory) and lifecycle journal.
+ Future<bool> claimPlatformStorage() async => StorageInstanceLock.tryAcquire(
+-  (await getApplicationSupportDirectory()).path,
++  '${(await getApplicationSupportDirectory()).path}/RSSReaderPreview',
+ );
+ 
+ Never exitPlatformProcess(int code, String message) {
+diff --git a/android/app/build.gradle.kts b/android/app/build.gradle.kts
+--- a/android/app/build.gradle.kts
++++ b/android/app/build.gradle.kts
+@@ -54,7 +54,7 @@
+     }
+ 
+     defaultConfig {
+-        applicationId = "io.devopen.dondurma"
++        applicationId = "com.localfirst.rssreader.preview"
+         minSdk = flutter.minSdkVersion
+         targetSdk = flutter.targetSdkVersion
+         versionCode = flutter.versionCode
+@@ -67,7 +67,7 @@
+             applicationIdSuffix = ".acceptance"
+             manifestPlaceholders["appLabel"] = "Dondurma (test)"
+         } else {
+-            manifestPlaceholders["appLabel"] = "Dondurma RSS Reader"
++            manifestPlaceholders["appLabel"] = "RSS Reader Preview"
+         }
+     }
+ 
+diff --git a/windows/CMakeLists.txt b/windows/CMakeLists.txt
+--- a/windows/CMakeLists.txt
++++ b/windows/CMakeLists.txt
+@@ -4,7 +4,7 @@
+ 
+ # The name of the executable created for the application. Change this to change
+ # the on-disk name of your application.
+-set(BINARY_NAME "dondurma")
++set(BINARY_NAME "rss_reader_preview")
+ 
+ # Explicitly opt in to modern CMake behaviors to avoid warnings with recent
+ # versions of CMake.
+diff --git a/windows/runner/Runner.rc b/windows/runner/Runner.rc
+--- a/windows/runner/Runner.rc
++++ b/windows/runner/Runner.rc
+@@ -90,12 +90,12 @@
+         BLOCK "040904e4"
+         BEGIN
+             VALUE "CompanyName", "DevOpen" "\0"
+-            VALUE "FileDescription", "Dondurma RSS Reader" "\0"
++            VALUE "FileDescription", "RSS Reader Preview" "\0"
+             VALUE "FileVersion", VERSION_AS_STRING "\0"
+-            VALUE "InternalName", "dondurma" "\0"
++            VALUE "InternalName", "rss_reader_preview" "\0"
+             VALUE "LegalCopyright", "Copyright (C) 2026 DevOpen. All rights reserved." "\0"
+-            VALUE "OriginalFilename", "dondurma.exe" "\0"
+-            VALUE "ProductName", "Dondurma RSS Reader" "\0"
++            VALUE "OriginalFilename", "rss_reader_preview.exe" "\0"
++            VALUE "ProductName", "RSS Reader Preview" "\0"
+             VALUE "ProductVersion", VERSION_AS_STRING "\0"
+         END
+     END
+diff --git a/windows/runner/main.cpp b/windows/runner/main.cpp
+--- a/windows/runner/main.cpp
++++ b/windows/runner/main.cpp
+@@ -11,7 +11,7 @@
+ // shared by every Flutter app; the title can change at run time
+ // (DesktopWindowService, localized titles). The existing window is
+ // therefore found by class AND by the executable of its process.
+-constexpr const wchar_t kWindowTitle[] = L"Dondurma RSS Reader";
++constexpr const wchar_t kWindowTitle[] = L"RSS Reader Preview";
+ constexpr const wchar_t kWindowClassName[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
+ 
+ namespace {
+@@ -68,7 +68,7 @@
+   // handle, so a crashed owner leaves nothing stale. The Dart storage lock
+   // stays the correctness guarantee if this handoff is bypassed.
+   HANDLE instance_mutex =
+-      ::CreateMutexW(nullptr, FALSE, L"Local\\io.devopen.dondurma.instance");
++      ::CreateMutexW(nullptr, FALSE, L"Local\\com.localfirst.rssreader.preview.instance");
+   if (instance_mutex != nullptr && ::GetLastError() == ERROR_ALREADY_EXISTS) {
+     HWND existing = FindExistingInstance();
+     if (existing != nullptr) {
+diff --git a/lib/services/desktop_window_service.dart b/lib/services/desktop_window_service.dart
+--- a/lib/services/desktop_window_service.dart
++++ b/lib/services/desktop_window_service.dart
+@@ -19,7 +19,7 @@
+   static const _boundsKey = 'desktopWindowBounds';
+   static const Size _defaultSize = Size(1280, 800);
+   static const Size _minimumSize = Size(760, 520);
+-  static const _appTitle = 'Dondurma RSS Reader';
++  static const _appTitle = 'RSS Reader Preview';
+ 
+   static DesktopWindowService? _instance;
+   static DesktopWindowService get instance =>
+diff --git a/supabase/schema.sql b/supabase/schema.sql
+new file mode 100644
+--- /dev/null
++++ b/supabase/schema.sql
+@@ -0,0 +1,45 @@
++-- Apply in a new Supabase project. The database is an optional sync service.
++begin;
++create table public.reader_sync (
++  user_id uuid not null references auth.users(id) on delete cascade default auth.uid(),
++  kind text not null check (kind in ('subscription','folder','read','star')),
++  entity_id text not null check (length(entity_id) between 1 and 2048),
++  payload jsonb not null check (jsonb_typeof(payload) = 'object' and octet_length(payload::text) <= 131072),
++  deleted boolean not null default false,
++  revision bigint not null default 1 check (revision > 0),
++  changed_at timestamptz not null default now(),
++  primary key (user_id, kind, entity_id)
++);
++alter table public.reader_sync enable row level security;
++revoke all on public.reader_sync from public, anon, authenticated;
++grant select, insert, update on public.reader_sync to authenticated;
++create policy sync_select on public.reader_sync for select to authenticated using ((select auth.uid()) = user_id);
++create policy sync_insert on public.reader_sync for insert to authenticated with check ((select auth.uid()) = user_id);
++create policy sync_update on public.reader_sync for update to authenticated using ((select auth.uid()) = user_id) with check ((select auth.uid()) = user_id);
++
++-- Compare-and-swap: stale updates return no rows. Retain tombstones for offline clients.
++create function public.reader_sync_write(
++  p_kind text, p_entity_id text, p_payload jsonb,
++  p_deleted boolean, p_expected_revision bigint
++) returns setof public.reader_sync
++language plpgsql security invoker set search_path = ''
++as $$
++begin
++  if auth.uid() is null then raise exception 'Authentication required'; end if;
++  if p_expected_revision = 0 then
++    return query insert into public.reader_sync (kind,entity_id,payload,deleted)
++      values (p_kind,p_entity_id,p_payload,p_deleted)
++      on conflict (user_id,kind,entity_id) do nothing
++      returning *;
++  else
++    return query update public.reader_sync
++      set payload=p_payload, deleted=p_deleted, revision=revision+1, changed_at=now()
++      where user_id=auth.uid() and kind=p_kind and entity_id=p_entity_id
++        and revision=p_expected_revision
++      returning *;
++  end if;
++end;
++$$;
++revoke all on function public.reader_sync_write(text,text,jsonb,boolean,bigint) from public, anon;
++grant execute on function public.reader_sync_write(text,text,jsonb,boolean,bigint) to authenticated;
++commit;
+diff --git a/LOCAL_FIRST_PREVIEW.md b/LOCAL_FIRST_PREVIEW.md
+new file mode 100644
+--- /dev/null
++++ b/LOCAL_FIRST_PREVIEW.md
+@@ -0,0 +1,25 @@
++# Local-first RSS Reader Preview
++
++Experimental derivative of [Dondurma RSS Reader](https://github.com/DevOpen-io/dondurma-rss-reader), MIT-licensed. The original license is retained. The preview is intended for personal development, not an official Dondurma release.
++
++## What changed
++
++- The original reader still starts and fetches feeds without any account, internet sync service, or cloud configuration.
++- Settings has a new **Cloud sync (preview)** dialog. It is optional and manually initiated. It signs in to your own Supabase project for one merge, using a publishable key (never a secret key). It does not store credentials or sessions.
++- Uploads missing subscriptions, folders, bookmarked feed snapshots and read marks; imports missing cloud records with the existing validated and journaled backup mechanism. Existing local entries win. An empty, broken, or unavailable cloud is never treated as a replacement database.
++- This first preview does **not** synchronize edits, removals, unread/unstar changes, or automatic background synchronization. Removed items may reappear after a merge. It is intended for controlled testing, not production two-way sync.
++- No Firefox extension.
++- Local Hive, lifecycle and offline media directories have a distinct preview subdirectory. Android has a separate application ID and Windows a separate executable and mutex to avoid overwriting a stock reader installation. No migration from upstream is automatic; manually use OPML/backup import.
++- Use the normal local backup function to back up data. Upstream backup includes subscriptions, reading marks and bookmarked snapshots, not every cached body or image.
++
++## Setup for optional cloud preview
++1. Create a new Supabase Free project (no paid plan or billing upgrade).
++2. In SQL editor, run `supabase/schema.sql` once in that new project.
++3. Under Authentication, add your own confirmed email/password user. Disable public signups if this project is only for you.
++4. Use the same project URL, publishable key, and user on each device. In the reader, go to Settings > Cloud sync (preview), enter details and consent to upload. Repeat only when you want to perform a merge.
++5. Never share private credentials, service-role keys or feed data on GitHub. This public repository contains application code only. Private feed URLs (including tokens) would be sent to your own Supabase database if you consent in the app.
++
++## Test builds
++The `localfirst-preview` branch contains a test-only CI workflow that analyzes the source, runs sync safety tests, and produces a debug APK and a portable Windows ZIP. It does not publish to an app store, sign a production release, or use any credentials. The original upstream release workflows are retained in the main branch for comparison but deliberately removed from the preview branch to avoid triggering them.
++
++Windows runtime and Android device validation are still required. Full sync needs a durable per-account outbox, stable identities, revision-aware reconciliation of updates and tombstones, and authenticated session management. The free-cloud provider must remain replaceable and never gate local reader startup.
