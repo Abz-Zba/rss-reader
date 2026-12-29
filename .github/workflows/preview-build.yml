@@ -1,0 +1,84 @@
+name: RSS preview builds
+on:
+  workflow_dispatch:
+  push:
+    branches: [localfirst-preview]
+    paths:
+      - 'localfirst-preview.patch'
+      - 'lib/**'
+      - 'test/**'
+      - 'android/**'
+      - 'windows/**'
+      - '.github/workflows/preview-build.yml'
+permissions:
+  contents: read
+env:
+  FLUTTER_VERSION: '3.50.2'
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: git apply --check localfirst-preview.patch
+      - run: git apply localfirst-preview.patch
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter gen-l10n
+      - run: dart format lib/services/cloud_sync_preview.dart lib/services/cloud_sync_transport.dart lib/widgets/settings/cloud_sync_dialog.dart test/cloud_sync_preview_test.dart test/cloud_sync_transport_test.dart
+      - run: flutter analyze
+      - run: flutter test test/cloud_sync_preview_test.dart test/cloud_sync_transport_test.dart
+  android:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: git apply --check localfirst-preview.patch
+      - run: git apply localfirst-preview.patch
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter gen-l10n
+      - run: flutter build apk --debug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rss-reader-preview-android
+          path: build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error
+  windows:
+    needs: validate
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - run: git apply --check localfirst-preview.patch
+      - run: git apply localfirst-preview.patch
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter config --enable-windows-desktop
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter gen-l10n
+      - run: flutter build windows --release
+      - name: Archive complete portable Windows app
+        shell: pwsh
+        run: Compress-Archive -Path build\windows\x64\runner\Release\* -DestinationPath rss-reader-preview-windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rss-reader-preview-windows
+          path: rss-reader-preview-windows.zip
+          if-no-files-found: error
